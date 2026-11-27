@@ -556,6 +556,7 @@ def _get_latest_call_id(cabin):
     response = requests.get(
         CALLS_BY_CABIN_URL.format(cabin=cabin),
         headers={"Authorization": CALLS_BY_CABIN_TOKEN},
+        params={"last_only": "1"},
         timeout=10,
     )
     response.raise_for_status()
