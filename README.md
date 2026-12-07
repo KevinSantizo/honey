@@ -5,3 +5,24 @@ Servicio Django/DRF que expone endpoints para enviar comandos a las cabinas Bitm
 # Documentación del API
 
 [Documentación vital-sings API](https://documenter.getpostman.com/view/25429540/2sB3dQwAK1)
+
+## Esperas y errores
+
+Todos los endpoints de cabina limitan la conexión Socket.IO a 5 segundos y
+devuelven JSON con estado `503` si el servidor de sockets no está disponible.
+Los comandos conservan sus mensajes y respuestas de éxito.
+
+| Endpoints | Espera del dato después de conectar | Sin respuesta |
+| --- | --- | --- |
+| `/height/`, `/weight/`, `/temperature/`, `/oxygen/` | 20 segundos | JSON `504` |
+| `/get-devices/` | 10 segundos | JSON `408`, con datos parciales si existen |
+| `/esfigmo/` | 240 segundos en segundo plano | Estado `timeout` al consultar el resultado |
+
+`/esfigmo/` conserva el flujo `step: start` (HTTP `202`) y `step: result`.
+`/take-call/` usa 3 segundos para conectar con el servicio de llamadas y 7 para
+la lectura HTTP antes de enviar el comando Socket.IO.
+
+Gunicorn atiende hasta cuatro solicitudes por worker mediante threads para que
+una medición en espera permita atender otros comandos. El broker mantiene un
+listener independiente por solicitud y elimina únicamente el de la solicitud
+que termina. `/send-data/` envía la telemetría sin la espera simulada de 10 segundos.

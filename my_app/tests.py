@@ -1,7 +1,9 @@
 from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
 import threading
 from unittest.mock import patch
 
+import requests
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -30,6 +32,14 @@ class PressureMeasurementApiTests(TestCase):
         self.assertEqual(measurement.cabin, "34")
         self.assertEqual(measurement.status, PressureMeasurement.Status.PENDING)
         thread.return_value.start.assert_called_once_with()
+
+    @patch("my_app.views.threading.Thread")
+    def test_start_normalizes_numeric_channel_for_background_broker(self, thread):
+        response = self.post_pressure({"channel": 34, "step": "start"})
+
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json()["channel"], "34")
+        self.assertEqual(thread.call_args.kwargs["args"][0], "34")
 
     def test_result_returns_latest_pending_measurement(self):
         measurement = PressureMeasurement.objects.create(cabin="34")
@@ -121,6 +131,21 @@ class PressureMeasurementWorkerTests(TestCase):
         measurement.refresh_from_db()
         self.assertEqual(measurement.status, PressureMeasurement.Status.TIMEOUT)
 
+    @patch("my_app.views.broker.publish_and_wait", side_effect=TimeoutError("offline"))
+    def test_worker_persists_connection_error_for_result_polling(self, publish_and_wait):
+        measurement = PressureMeasurement.objects.create(cabin="34")
+
+        _run_pressure_measure_async("34", str(measurement.pk))
+
+        response = self.client.post(
+            reverse("esfigmo"),
+            data={"channel": "34", "step": "result", "run_id": str(measurement.pk)},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "error")
+        self.assertEqual(response.json()["error"], "offline")
+
 
 class FakeSocketClient:
     connected = True
@@ -157,7 +182,7 @@ class TemperatureApiTests(SimpleTestCase):
                     broker._sio = socket_client
                     with (
                         patch("my_app.views.broker", broker),
-                        patch("my_app.views.TEMPERATURE_RESPONSE_TIMEOUT_SECONDS", 0.01),
+                        patch("my_app.views.SOCKET_RESPONSE_TIMEOUT_SECONDS", 0.01),
                     ):
                         response = self.post_temperature({"channel": "34"})
 
@@ -193,7 +218,7 @@ class TemperatureApiTests(SimpleTestCase):
         broker._sio = FakeSocketClient()
         with (
             patch("my_app.views.broker", broker),
-            patch("my_app.views.TEMPERATURE_RESPONSE_TIMEOUT_SECONDS", 0.01),
+            patch("my_app.views.SOCKET_RESPONSE_TIMEOUT_SECONDS", 0.01),
         ):
             response = self.post_temperature({"channel": "34"})
 
@@ -274,3 +299,225 @@ class SocketBrokerConnectionTests(SimpleTestCase):
                 broker.publish_and_wait("34", "34-cmd", {})
 
         self.assertEqual(broker._sio.handlers["/"], {})
+
+
+CABIN_ENDPOINTS = (
+    "height", "weight", "esfigmo", "oxygen", "temperature", "stethoscope",
+    "patient-exit", "activate-emergency", "deactivate-emergency", "take-call",
+    "end-call", "get-devices", "switch-derm-camera", "open-door", "close-door",
+    "turn-on-light", "turn-off-light", "turn-on-ventilation", "turn-off-ventilation",
+)
+
+
+class CabinApiTests(SimpleTestCase):
+    def post_cabin(self, endpoint, payload=None):
+        return self.client.post(
+            reverse(endpoint), data=payload or {"channel": "34"},
+            content_type="application/json",
+        )
+
+    def test_single_readings_accept_flat_and_enveloped_messages(self):
+        for endpoint, vital_sign, value in (
+            ("height", "height", 170), ("weight", "Weight", 70),
+            ("weight", "weight", 70),
+        ):
+            reading = {"vs": vital_sign, "valor": value}
+            for payload in (reading, {"channel": "34", "message": reading}):
+                with self.subTest(endpoint=endpoint, payload=payload):
+                    broker = SocketBroker()
+                    broker._sio = FakeSocketClient([payload])
+                    with (
+                        patch("my_app.views.broker", broker),
+                        patch("my_app.views.SOCKET_RESPONSE_TIMEOUT_SECONDS", 0.01),
+                    ):
+                        response = self.post_cabin(endpoint)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json()["data"], reading)
+
+    def test_oxygen_aggregates_both_readings(self):
+        broker = SocketBroker()
+        broker._sio = FakeSocketClient([
+            {"channel": "99", "message": {"vs": "SpO2", "valor": 10}},
+            {"channel": "34", "message": {"vs": "SpO2", "valor": 98}},
+            {"vs": "tmp", "valor": 36.5},
+            {"vs": "bpm", "valor": 70},
+        ])
+        with patch("my_app.views.broker", broker):
+            response = self.post_cabin("oxygen")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"], {"SpO2": 98, "bpm": 70})
+
+    def test_all_synchronous_measurements_return_json_on_timeout(self):
+        for endpoint in ("height", "weight", "oxygen", "temperature", "get-devices"):
+            with self.subTest(endpoint=endpoint):
+                broker = SocketBroker()
+                broker._sio = FakeSocketClient()
+                with (
+                    patch("my_app.views.broker", broker),
+                    patch("my_app.views.SOCKET_RESPONSE_TIMEOUT_SECONDS", 0.01),
+                    patch("my_app.views.DEVICE_RESPONSE_TIMEOUT_SECONDS", 0.01),
+                ):
+                    response = self.post_cabin(endpoint)
+                self.assertEqual(response.status_code, 408 if endpoint == "get-devices" else 504)
+                self.assertFalse(response.json()["result"])
+                self.assertEqual(broker._sio.handlers["/"], {})
+
+    def test_devices_accept_dict_and_serialized_readings(self):
+        readings = {name: True for name in ("esfigmo", "oximetro", "peso", "temperatura", "altura")}
+        for serialized in (False, True):
+            with self.subTest(serialized=serialized):
+                messages = [{"dv": name, "valor": value} for name, value in readings.items()]
+                if serialized:
+                    messages = [str(message) for message in messages]
+                broker = SocketBroker()
+                broker._sio = FakeSocketClient(messages)
+                with (
+                    patch("my_app.views.broker", broker),
+                    patch("my_app.views.DEVICE_RESPONSE_TIMEOUT_SECONDS", 0.01),
+                ):
+                    response = self.post_cabin("get-devices")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["data"], readings)
+
+    def test_devices_preserve_partial_readings_on_timeout(self):
+        broker = SocketBroker()
+        broker._sio = FakeSocketClient([{"dv": "altura", "valor": True}])
+        with (
+            patch("my_app.views.broker", broker),
+            patch("my_app.views.DEVICE_RESPONSE_TIMEOUT_SECONDS", 0.01),
+        ):
+            response = self.post_cabin("get-devices")
+        self.assertEqual(response.status_code, 408)
+        self.assertEqual(response.json()["data"], {"altura": True})
+
+    def test_connection_failure_returns_json_for_every_synchronous_cabin_endpoint(self):
+        for endpoint in CABIN_ENDPOINTS:
+            if endpoint == "esfigmo":
+                continue  # Pressure connects in its background worker.
+            with self.subTest(endpoint=endpoint):
+                broker = SocketBroker()
+                with (
+                    patch("my_app.views.broker", broker),
+                    patch("honeycomb.socket.broker", broker),
+                    patch.object(broker, "_connect_client", side_effect=RuntimeError("offline")),
+                    patch("my_app.views._get_latest_call_id", return_value=123),
+                    self.assertLogs("my_app.views", level="ERROR"),
+                ):
+                    response = self.post_cabin(endpoint)
+                self.assertEqual(response.status_code, 503)
+                self.assertFalse(response.json()["result"])
+                self.assertEqual(response.json()["channel"], "34")
+
+    def test_command_endpoints_preserve_published_messages(self):
+        commands = {
+            "stethoscope": [("34-cmd", {"type": "command", "vital-sign": "mic"})],
+            "patient-exit": [
+                (channel, {"type": "navigation", "vital-sign": "end-screen"})
+                for channel in ("34-cmd", "34")
+            ],
+            "activate-emergency": [("34-cmd", {"type": "command", "vital-sign": "e-stop"})],
+            "deactivate-emergency": [("34-cmd", {"type": "command", "vital-sign": "N-e-stop"})],
+            "take-call": [("34-cmd", {
+                "type": "doctor-take-call", "status": "answered", "id": 123,
+                "assistant-id": "None", "cabin-id": "34",
+            })],
+            "end-call": [
+                ("34-cmd", {"type": "navigation", "screen": "end-screen"}),
+                ("34-cmd", {"type": "command", "vital-sign": "close"}),
+            ],
+            "switch-derm-camera": [("34", {"type": "command", "vital-sign": "derm-camera"})],
+        }
+        for endpoint, sign in (
+            ("open-door", "chapaOff"), ("close-door", "chapaOn"),
+            ("turn-on-light", "LightsOn"), ("turn-off-light", "LightsOff"),
+            ("turn-on-ventilation", "VentOn"), ("turn-off-ventilation", "VentOff"),
+        ):
+            commands[endpoint] = [("34-cmd", {"type": "command", "vital-sign": sign})]
+
+        for endpoint, expected in commands.items():
+            with self.subTest(endpoint=endpoint):
+                broker = SocketBroker()
+                broker._sio = FakeSocketClient()
+                with (
+                    patch("honeycomb.socket.broker", broker),
+                    patch("my_app.views._get_latest_call_id", return_value=123),
+                ):
+                    response = self.post_cabin(endpoint, {"channel": 34})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {"result": True})
+                self.assertEqual(broker._sio.emitted, [
+                    ("publish", {"channel": channel, "message": message})
+                    for channel, message in expected
+                ])
+
+    def test_invalid_channel_and_malformed_json_are_rejected_on_all_cabin_endpoints(self):
+        for endpoint in CABIN_ENDPOINTS:
+            for payload in ("{", "[]", '{"channel": true}', '{"channel": " "}'):
+                with self.subTest(endpoint=endpoint, payload=payload):
+                    response = self.client.post(
+                        reverse(endpoint), data=payload, content_type="application/json",
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    self.assertFalse(response.json()["result"])
+
+    def test_options_preflight_does_not_require_channel(self):
+        for endpoint in CABIN_ENDPOINTS:
+            with self.subTest(endpoint=endpoint):
+                self.assertEqual(self.client.options(reverse(endpoint)).status_code, 200)
+
+    @patch("my_app.views.requests.get", side_effect=requests.Timeout("slow upstream"))
+    @patch("my_app.views.send_socket_message")
+    def test_take_call_reports_upstream_timeout_without_sending_command(self, send, get):
+        response = self.post_cabin("take-call", {"channel": "cabin-34"})
+        self.assertEqual(response.status_code, 502)
+        self.assertFalse(response.json()["result"])
+        send.assert_not_called()
+
+    @patch("my_app.views.libhoney.new_event")
+    def test_send_data_enqueues_telemetry_and_returns_payload(self, new_event):
+        payload = {"source": "test"}
+        response = self.post_cabin("send-data", payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"result": True, "data": payload})
+        new_event.return_value.add.assert_called_once_with(payload)
+        new_event.return_value.send.assert_called_once_with()
+
+
+class SocketBrokerConcurrencyTests(SimpleTestCase):
+    def test_parallel_waits_keep_each_others_listeners_until_finished(self):
+        for second_channel in ("34", "35"):
+            with self.subTest(second_channel=second_channel):
+                broker = SocketBroker()
+                client = FakeSocketClient()
+                broker._sio = client
+                published = {sign: threading.Event() for sign in ("height", "weight")}
+
+                def emit(event_name, payload):
+                    if event_name == "publish":
+                        published[payload["message"]["vital-sign"]].set()
+
+                def measure(channel, sign):
+                    return broker.publish_and_wait(
+                        channel, f"{channel}-cmd", {"vital-sign": sign},
+                        predicate=lambda reading: reading.get("vs") == sign,
+                        timeout=2,
+                    )
+
+                with patch.object(client, "emit", side_effect=emit), ThreadPoolExecutor(2) as executor:
+                    first = executor.submit(measure, "34", "height")
+                    second = executor.submit(measure, second_channel, "weight")
+                    self.assertTrue(published["height"].wait(1))
+                    self.assertTrue(published["weight"].wait(1))
+                    client.handlers["/"]["message"]({
+                        "channel": "34", "message": {"vs": "height", "valor": 170},
+                    })
+                    self.assertEqual(first.result(timeout=1)["message"]["valor"], 170)
+                    self.assertIn("message", client.handlers["/"])
+                    client.handlers["/"]["message"]({
+                        "channel": "99", "message": {"vs": "weight", "valor": 10},
+                    })
+                    self.assertFalse(second.done())
+                    client.handlers["/"][second_channel]({"vs": "weight", "valor": 70})
+                    self.assertEqual(second.result(timeout=1)["message"]["valor"], 70)
+                self.assertEqual(client.handlers["/"], {})
+                self.assertEqual(broker._listeners, {})

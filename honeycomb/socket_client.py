@@ -10,6 +10,7 @@ from engineio.exceptions import ConnectionError as EIOConnectionError
 from socketio.exceptions import ConnectionError as SIOConnectionError
 
 DEFAULT_URL = "https://socketio.bitmec.com:2096"
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 5
 
 JSON = Dict[str, Any]
 Predicate = Callable[[JSON], bool]
@@ -22,6 +23,9 @@ class SocketBroker:
         self._lock = threading.Lock()
         self._connection_lock = threading.Lock()
         self._connection_attempt = None
+        self._listener_lock = threading.Lock()
+        self._listeners = {}
+        self._emit_lock = threading.Lock()
 
     def _connect(self, transports, socketio_path, headers, wait_timeout):
         self._sio = socketio.Client(
@@ -66,7 +70,9 @@ class SocketBroker:
                     last_exc = exc
             raise RuntimeError(f"Socket.IO connect failed: {type(last_exc).__name__}: {last_exc}")
 
-    def _ensure_client(self, timeout: Optional[float] = None) -> socketio.Client:
+    def _ensure_client(
+        self, timeout: Optional[float] = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    ) -> socketio.Client:
         if timeout is None:
             return self._connect_client()
 
@@ -118,6 +124,33 @@ class SocketBroker:
         cls._safe_unbind(sio, event_name, namespace)
         sio.on(event_name, handler)
 
+    def _add_listener(self, sio, event_name, token, handler):
+        key = (sio, event_name)
+        with self._listener_lock:
+            if key not in self._listeners:
+                listeners = {}
+                self._listeners[key] = listeners
+
+                def dispatch(payload):
+                    with self._listener_lock:
+                        callbacks = tuple(listeners.values())
+                    for callback in callbacks:
+                        callback(payload)
+
+                self._safe_bind(sio, event_name, dispatch)
+            self._listeners[key][token] = handler
+
+    def _remove_listener(self, sio, event_name, token):
+        key = (sio, event_name)
+        with self._listener_lock:
+            listeners = self._listeners.get(key)
+            if listeners is None:
+                return
+            listeners.pop(token, None)
+            if not listeners:
+                self._safe_unbind(sio, event_name)
+                self._listeners.pop(key)
+
     @staticmethod
     def _normalize_payload(raw_payload: Any, assumed_channel: str) -> Tuple[str, JSON, JSON]:
         if isinstance(raw_payload, dict) and "message" in raw_payload and "channel" in raw_payload:
@@ -144,17 +177,20 @@ class SocketBroker:
         message: Dict[str, Any],
         predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
         timeout: int = 15,
-        connect_timeout: Optional[float] = None,
+        connect_timeout: Optional[float] = DEFAULT_CONNECT_TIMEOUT_SECONDS,
     ) -> Optional[Dict[str, Any]]:
+        sub_channel = str(sub_channel)
+        pub_channel = str(pub_channel)
         sio = self._ensure_client(timeout=connect_timeout)
         event = threading.Event()
+        token = object()
         answer: Optional[Dict[str, Any]] = None
 
         def on_any(payload: Any) -> None:
             nonlocal answer
             try:
                 channel, inner, normalized = self._normalize_payload(payload, sub_channel)
-                if channel != sub_channel:
+                if channel != sub_channel or event.is_set():
                     return
                 if predicate is not None and not predicate(inner):
                     return
@@ -163,21 +199,21 @@ class SocketBroker:
             except Exception:
                 pass
 
-        self._safe_bind(sio, "message", on_any, "/")
-        self._safe_bind(sio, sub_channel, on_any, "/")
-
         try:
-            try:
-                sio.emit("subscribe", sub_channel)
-            except Exception:
-                sio.emit("subscribe", {"channel": sub_channel})
+            self._add_listener(sio, "message", token, on_any)
+            self._add_listener(sio, sub_channel, token, on_any)
+            with self._emit_lock:
+                try:
+                    sio.emit("subscribe", sub_channel)
+                except Exception:
+                    sio.emit("subscribe", {"channel": sub_channel})
 
-            sio.emit("publish", {"channel": pub_channel, "message": message})
+                sio.emit("publish", {"channel": pub_channel, "message": message})
             ok = event.wait(timeout)
             return answer if ok else None
         finally:
-            self._safe_unbind(sio, "message", "/")
-            self._safe_unbind(sio, sub_channel, "/")
+            self._remove_listener(sio, "message", token)
+            self._remove_listener(sio, sub_channel, token)
 
     def close(self):
         with self._lock:
@@ -191,7 +227,8 @@ class SocketBroker:
                 
     def publish(self, pub_channel: str, message: Dict[str, Any]) -> None:
         sio = self._ensure_client()
-        sio.emit("publish", {"channel": pub_channel, "message": message})
+        with self._emit_lock:
+            sio.emit("publish", {"channel": str(pub_channel), "message": message})
 
 
 broker = SocketBroker()

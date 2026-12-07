@@ -1,6 +1,5 @@
 from django.http import HttpResponse, JsonResponse
 import ast
-import time
 import json
 import logging
 import libhoney
@@ -15,15 +14,15 @@ import threading
 from django.shortcuts import render
 
 from honeycomb.socket import send_socket_message
-from honeycomb.socket_client import broker
+from honeycomb.socket_client import DEFAULT_CONNECT_TIMEOUT_SECONDS, broker
 from my_app.models import PressureMeasurement
 
 
 CALLS_BY_CABIN_URL = "https://api2.bitmec.com/api/cabin/calls-by-cabin/{cabin}/"
 CALLS_BY_CABIN_TOKEN = "Token 85e95e0a0a65010672f85c0f4f03f93a2ec190ae"
 PRESSURE_RUN_TTL_SECONDS = 600
-TEMPERATURE_RESPONSE_TIMEOUT_SECONDS = 20
-TEMPERATURE_CONNECT_TIMEOUT_SECONDS = 5
+SOCKET_RESPONSE_TIMEOUT_SECONDS = 20
+DEVICE_RESPONSE_TIMEOUT_SECONDS = 10
 logger = logging.getLogger(__name__)
 
 
@@ -32,6 +31,86 @@ def index(request):
 
 
 libhoney.init(writekey='cQDbjNT0FAoOYWFA5XJwBC', dataset='telemetry')
+
+
+class CabinRequestError(ValueError):
+    pass
+
+
+class CabinAPIView(views.APIView):
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        if request.method != "POST":
+            return
+        try:
+            payload = json.loads(request.body or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise CabinRequestError("Body JSON inválido") from exc
+
+        cabin = payload.get("channel") if isinstance(payload, dict) else None
+        if (
+            isinstance(cabin, bool)
+            or not isinstance(cabin, (str, int))
+            or not str(cabin).strip()
+        ):
+            raise CabinRequestError("Debe enviar 'channel' válido")
+        self.cabin = str(cabin).strip()
+        self.payload = {**payload, "channel": self.cabin}
+
+    def handle_exception(self, exc):
+        if isinstance(exc, CabinRequestError):
+            return JsonResponse({"result": False, "error": str(exc)}, status=400)
+        if isinstance(exc, (RuntimeError, OSError, SocketIOError)):
+            cabin = getattr(self, "cabin", None)
+            logger.exception("No se pudo comunicar con la cabina %s", cabin)
+            return JsonResponse(
+                {
+                    "result": False,
+                    "error": "No se pudo conectar con el servidor de la cabina",
+                    "channel": cabin,
+                },
+                status=503,
+            )
+        return super().handle_exception(exc)
+
+
+class SingleVitalSignSocketMessage(CabinAPIView):
+    vital_sign = None
+    response_sign = None
+
+    def post(self, request):
+        cabin = self.cabin
+
+        def predicate(msg):
+            if not isinstance(msg, dict):
+                return False
+            inner = msg.get("message", msg)
+            return (
+                isinstance(inner, dict)
+                and str(inner.get("vs", "")).lower() == self.response_sign
+            )
+
+        result = broker.publish_and_wait(
+            sub_channel=cabin,
+            pub_channel=f"{cabin}-cmd",
+            message={"type": "command", "vital-sign": self.vital_sign},
+            predicate=predicate,
+            timeout=SOCKET_RESPONSE_TIMEOUT_SECONDS,
+            connect_timeout=DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        )
+        if result is None:
+            return JsonResponse(
+                {
+                    "result": False,
+                    "error": "Timeout esperando respuesta de la cabina",
+                    "channel": cabin,
+                },
+                status=504,
+            )
+        return JsonResponse(
+            {"result": True, "channel": result["channel"], "data": result["message"]},
+            status=200,
+        )
 
 
 class SendHoneyCombData(views.APIView):
@@ -49,15 +128,6 @@ class SendHoneyCombData(views.APIView):
         event = libhoney.new_event()
         payload = data
 
-        # Simular un proceso de espera
-        count = 0
-        while True:
-            count += 1
-            time.sleep(1)
-            print(f'{count} seconds elapsed')
-            if count == 10:
-                break
-
         event.add(payload)
         event.send()
 
@@ -67,132 +137,19 @@ class SendHoneyCombData(views.APIView):
         return response
 
 # Height
-# class SendHeightSocketMessage(views.APIView):
-#     def post(self, request):
-#         req = json.loads(self.request.body)
-#         cabin = req['channel']
-#         message = {
-#             "type": "command",
-#             "vital-sign": "height"
-#         }
-#         send_socket_message(f"{cabin}-cmd", message)
-#         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
+class SendHeightSocketMessage(SingleVitalSignSocketMessage):
+    vital_sign = "height"
+    response_sign = "height"
 
-class SendHeightSocketMessage(views.APIView):
-    def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req["channel"]
-
-        sub_channel = cabin
-        pub_channel = f"{cabin}-cmd"
-
-        message = {
-            "type": "command",
-            "vital-sign": "height"
-        }
-
-        def predicate(msg: dict) -> bool:
-            if not isinstance(msg, dict):
-                return False
-
-            inner = msg.get("message")
-            if not isinstance(inner, dict):
-                return False
-
-            return inner.get("vs") == "height"
-
-        result = broker.publish_and_wait(
-            sub_channel=sub_channel,
-            pub_channel=pub_channel,
-            message=message,
-            predicate=predicate,
-            timeout=90,
-        )
-
-        if result is None:
-            return JsonResponse(
-                {
-                    "result": False,
-                    "error": "Timeout esperando respuesta de la cabina",
-                    "channel": sub_channel,
-                },
-                status=504,
-            )
-
-        return JsonResponse(
-            {
-                "result": True,
-                "channel": result["channel"],
-                "data": result["message"],     
-            },
-            status=200,
-        )
 
 # Weight
-# class SendWeightSocketMessage(views.APIView):
-#     def post(self, request):
-#         req = json.loads(self.request.body)
-#         cabin = req['channel']
-#         message = {
-#             "type": "command",
-#             "vital-sign": "weight"
-#         }
-#         send_socket_message(f"{cabin}-cmd", message)
-#         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
-
-class SendWeightSocketMessage(views.APIView):
-    def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req["channel"]
-
-        sub_channel = cabin
-        pub_channel = f"{cabin}-cmd"
-
-        message = {
-            "type": "command",
-            "vital-sign": "weight"
-        }
-
-        def predicate(msg: dict) -> bool:
-            if not isinstance(msg, dict):
-                return False
-
-            inner = msg.get("message")
-            if not isinstance(inner, dict):
-                return False
-
-            return inner.get("vs") == "Weight"
-
-        result = broker.publish_and_wait(
-            sub_channel=sub_channel,
-            pub_channel=pub_channel,
-            message=message,
-            predicate=predicate,
-            timeout=90,
-        )
-
-        if result is None:
-            return JsonResponse(
-                {
-                    "result": False,
-                    "error": "Timeout esperando respuesta de la cabina",
-                    "channel": sub_channel,
-                },
-                status=504,
-            )
-
-        return JsonResponse(
-            {
-                "result": True,
-                "channel": result["channel"],
-                "data": result["message"],     
-            },
-            status=200,
-        )
+class SendWeightSocketMessage(SingleVitalSignSocketMessage):
+    vital_sign = "weight"
+    response_sign = "weight"
 
 
 # Pressure
-# class SendPressureSocketMessage(views.APIView):
+# class SendPressureSocketMessage(CabinAPIView):
 #     def post(self, request):
 #         req = json.loads(self.request.body)
 #         cabin = req['channel']
@@ -269,24 +226,11 @@ def _run_pressure_measure_async(cabin: str, run_id: str):
         close_old_connections()
 
 
-class SendPressureSocketMessage(views.APIView):
+class SendPressureSocketMessage(CabinAPIView):
     def post(self, request):
-        try:
-            req = json.loads(request.body or b"{}")
-        except json.JSONDecodeError:
-            return JsonResponse(
-                {"result": False, "error": "Body JSON inválido"},
-                status=400,
-            )
-
-        cabin = req.get("channel")
+        req = self.payload
+        cabin = self.cabin
         step = req.get("step")
-
-        if not cabin:
-            return JsonResponse(
-                {"result": False, "error": "Debe enviar 'channel'"},
-                status=400,
-            )
 
         if step not in ("start", "result"):
             return JsonResponse(
@@ -368,7 +312,7 @@ class SendPressureSocketMessage(views.APIView):
         )
 
 # Oxygen
-# class SendOxygenSocketMessage(views.APIView):
+# class SendOxygenSocketMessage(CabinAPIView):
 #     def post(self, request):
 #         req = json.loads(self.request.body)
 #         cabin = req['channel']
@@ -379,10 +323,9 @@ class SendPressureSocketMessage(views.APIView):
 #         send_socket_message(f"{cabin}-cmd", message)
 #         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
 
-class SendOxygenSocketMessage(views.APIView):
+class SendOxygenSocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req["channel"]
+        cabin = self.cabin
 
         sub_channel = cabin
         pub_channel = f"{cabin}-cmd"
@@ -416,7 +359,8 @@ class SendOxygenSocketMessage(views.APIView):
             pub_channel=pub_channel,
             message=message,
             predicate=predicate,
-            timeout=90,
+            timeout=SOCKET_RESPONSE_TIMEOUT_SECONDS,
+            connect_timeout=DEFAULT_CONNECT_TIMEOUT_SECONDS,
         )
 
         if result is None:
@@ -441,100 +385,15 @@ class SendOxygenSocketMessage(views.APIView):
 
 
 # Temperature
-# class SendTemperatureSocketMessage(views.APIView):
-#     def post(self, request):
-#         req = json.loads(self.request.body)
-#         cabin = req['channel']
-#         message = {
-#             "type": "command",
-#             "vital-sign": "temperature"
-#         }
-#         send_socket_message(f"{cabin}-cmd", message)
-#         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
-
-class SendTemperatureSocketMessage(views.APIView):
-    def post(self, request):
-        try:
-            req = json.loads(request.body or b"{}")
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return JsonResponse(
-                {"result": False, "error": "Body JSON inválido"}, status=400,
-            )
-
-        cabin = req.get("channel") if isinstance(req, dict) else None
-        if (
-            isinstance(cabin, bool)
-            or not isinstance(cabin, (str, int))
-            or not str(cabin).strip()
-        ):
-            return JsonResponse(
-                {"result": False, "error": "Debe enviar 'channel' válido"}, status=400,
-            )
-        cabin = str(cabin).strip()
-
-        sub_channel = cabin
-        pub_channel = f"{cabin}-cmd"
-
-        message = {
-            "type": "command",
-            "vital-sign": "temperature"
-        }
-
-        def predicate(msg: dict) -> bool:
-            if not isinstance(msg, dict):
-                return False
-
-            inner = msg.get("message", msg)
-            if not isinstance(inner, dict):
-                return False
-
-            return inner.get("vs") == "tmp"
-
-        try:
-            result = broker.publish_and_wait(
-                sub_channel=sub_channel,
-                pub_channel=pub_channel,
-                message=message,
-                predicate=predicate,
-                timeout=TEMPERATURE_RESPONSE_TIMEOUT_SECONDS,
-                connect_timeout=TEMPERATURE_CONNECT_TIMEOUT_SECONDS,
-            )
-        except (RuntimeError, OSError, SocketIOError):
-            logger.exception("No se pudo solicitar temperatura en la cabina %s", cabin)
-            return JsonResponse(
-                {
-                    "result": False,
-                    "error": "No se pudo conectar con el servidor de la cabina",
-                    "channel": sub_channel,
-                },
-                status=503,
-            )
-
-        if result is None:
-            return JsonResponse(
-                {
-                    "result": False,
-                    "error": "Timeout esperando respuesta de la cabina",
-                    "channel": sub_channel,
-                },
-                status=504,
-            )
-
-        return JsonResponse(
-            {
-                "result": True,
-                "channel": result["channel"],
-                "data": result["message"],     
-            },
-            status=200,
-        )
+class SendTemperatureSocketMessage(SingleVitalSignSocketMessage):
+    vital_sign = "temperature"
+    response_sign = "tmp"
 
 
 # Esteto
-class SendEstetoSocketMessage(views.APIView):
+class SendEstetoSocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
         message = {
             "type": "command",
             "vital-sign": "mic"
@@ -544,10 +403,9 @@ class SendEstetoSocketMessage(views.APIView):
 
 
 # Booth control
-class SendPatientExitSocketMessage(views.APIView):
+class SendPatientExitSocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
         message = {
             "type": "navigation",
             "vital-sign": "end-screen"
@@ -559,10 +417,9 @@ class SendPatientExitSocketMessage(views.APIView):
 
 
 # Emergency
-class SendActivateEmergencySocketMessage(views.APIView):
+class SendActivateEmergencySocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
         message = {
             "type": "command",
             "vital-sign": "e-stop",
@@ -572,15 +429,14 @@ class SendActivateEmergencySocketMessage(views.APIView):
         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
 
 
-class SendDeactivateEmergencySocketMessage(views.APIView):
+class SendDeactivateEmergencySocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
         message = {
             "type": "command",
             "vital-sign": "N-e-stop",
         }
-        send_socket_message
+        send_socket_message(f"{cabin}-cmd", message)
         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
     
 
@@ -589,7 +445,7 @@ def _get_latest_call_id(cabin):
         CALLS_BY_CABIN_URL.format(cabin=cabin),
         headers={"Authorization": CALLS_BY_CABIN_TOKEN},
         params={"last_only": "1"},
-        timeout=10,
+        timeout=(3, 7),
     )
     response.raise_for_status()
 
@@ -618,22 +474,9 @@ def _get_cabin_number_from_channel(channel):
 
 
 # Take call
-class TakeCallSocketMessage(views.APIView):
+class TakeCallSocketMessage(CabinAPIView):
     def post(self, request):
-        try:
-            req = json.loads(request.body or b"{}")
-        except json.JSONDecodeError:
-            return JsonResponse(
-                {"result": False, "error": "Body JSON inválido"},
-                status=400,
-            )
-
-        cabin = req.get("channel")
-        if not cabin:
-            return JsonResponse(
-                {"result": False, "error": "Debe enviar 'channel'"},
-                status=400,
-            )
+        cabin = self.cabin
 
         cabin_number = _get_cabin_number_from_channel(cabin)
         if not cabin_number.isdigit():
@@ -690,10 +533,9 @@ class TakeCallSocketMessage(views.APIView):
 
 
 # End Call
-class EndCallSocketMessage(views.APIView):
+class EndCallSocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
 
         end_call_message = {
             'type': 'navigation',
@@ -713,22 +555,9 @@ class EndCallSocketMessage(views.APIView):
 
 
 #Obtener info de los dispositivos médicos de la cabina
-class GetDiveces(views.APIView):
+class GetDiveces(CabinAPIView):
     def post(self, request):
-        try:
-            req = json.loads(request.body or b"{}")
-        except json.JSONDecodeError:
-            return JsonResponse(
-                {"result": False, "error": "Body JSON inválido"},
-                status=400,
-            )
-
-        cabin = req.get("channel")
-        if not cabin:
-            return JsonResponse(
-                {"result": False, "error": "Debe enviar 'channel'"},
-                status=400,
-            )
+        cabin = self.cabin
 
         sub_channel = cabin
         pub_channel = f"{cabin}-cmd"
@@ -745,7 +574,7 @@ class GetDiveces(views.APIView):
             if not isinstance(msg, dict):
                 return None
 
-            inner = msg.get("message", msg)
+            inner = msg.get("message", msg.get("value", msg))
 
             if isinstance(inner, dict):
                 return inner
@@ -785,7 +614,8 @@ class GetDiveces(views.APIView):
             pub_channel=pub_channel,
             message=message,
             predicate=predicate,
-            timeout=10,
+            timeout=DEVICE_RESPONSE_TIMEOUT_SECONDS,
+            connect_timeout=DEFAULT_CONNECT_TIMEOUT_SECONDS,
         )
 
         if result is None:
@@ -810,10 +640,9 @@ class GetDiveces(views.APIView):
         )
         
 # Cambiar a la cámara de dermatoscopía
-class SendDermCameraSocketMessage(views.APIView):
+class SendDermCameraSocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
         message = {
             "type": "command",
             "vital-sign": "derm-camera"
@@ -823,10 +652,9 @@ class SendDermCameraSocketMessage(views.APIView):
     
     
 #Abrir puerta de la cabina
-class OpenDoorSocketMessage(views.APIView):
+class OpenDoorSocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
 
         open_door_message = {
             'type': 'command',
@@ -839,10 +667,9 @@ class OpenDoorSocketMessage(views.APIView):
         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
     
 #Cerrar puerta de la cabina
-class CloseDoorSocketMessage(views.APIView):
+class CloseDoorSocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
 
         close_door_message = {
             'type': 'command',
@@ -854,10 +681,9 @@ class CloseDoorSocketMessage(views.APIView):
         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
 
 #Encender luz de la cabina
-class TurnOnLightSocketMessage(views.APIView):
+class TurnOnLightSocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
 
         turn_on_light_message = {
             'type': 'command',
@@ -869,10 +695,9 @@ class TurnOnLightSocketMessage(views.APIView):
         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
 
 #Apagar luz de la cabina
-class TurnOffLightSocketMessage(views.APIView):
+class TurnOffLightSocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
 
         turn_off_light_message = {
             'type': 'command',
@@ -884,10 +709,9 @@ class TurnOffLightSocketMessage(views.APIView):
         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
 
 # Encender la ventilación de la cabina
-class TurnOnVentilationSocketMessage(views.APIView):
+class TurnOnVentilationSocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
 
         turn_on_ventilation_message = {
             'type': 'command',
@@ -899,10 +723,9 @@ class TurnOnVentilationSocketMessage(views.APIView):
         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
 
 # Apagar la ventilación de la cabina
-class TurnOffVentilationSocketMessage(views.APIView):
+class TurnOffVentilationSocketMessage(CabinAPIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req['channel']
+        cabin = self.cabin
 
         turn_off_ventilation_message = {
             'type': 'command',
