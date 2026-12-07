@@ -2,8 +2,10 @@ from django.http import HttpResponse, JsonResponse
 import ast
 import time
 import json
+import logging
 import libhoney
 import requests
+from socketio.exceptions import SocketIOError
 from datetime import datetime, timedelta, timezone
 from rest_framework import generics, views, response, status, filters, viewsets
 from django.core.exceptions import ValidationError
@@ -20,6 +22,9 @@ from my_app.models import PressureMeasurement
 CALLS_BY_CABIN_URL = "https://api2.bitmec.com/api/cabin/calls-by-cabin/{cabin}/"
 CALLS_BY_CABIN_TOKEN = "Token 85e95e0a0a65010672f85c0f4f03f93a2ec190ae"
 PRESSURE_RUN_TTL_SECONDS = 600
+TEMPERATURE_RESPONSE_TIMEOUT_SECONDS = 20
+TEMPERATURE_CONNECT_TIMEOUT_SECONDS = 5
+logger = logging.getLogger(__name__)
 
 
 def index(request):
@@ -449,8 +454,23 @@ class SendOxygenSocketMessage(views.APIView):
 
 class SendTemperatureSocketMessage(views.APIView):
     def post(self, request):
-        req = json.loads(self.request.body)
-        cabin = req["channel"]
+        try:
+            req = json.loads(request.body or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JsonResponse(
+                {"result": False, "error": "Body JSON inválido"}, status=400,
+            )
+
+        cabin = req.get("channel") if isinstance(req, dict) else None
+        if (
+            isinstance(cabin, bool)
+            or not isinstance(cabin, (str, int))
+            or not str(cabin).strip()
+        ):
+            return JsonResponse(
+                {"result": False, "error": "Debe enviar 'channel' válido"}, status=400,
+            )
+        cabin = str(cabin).strip()
 
         sub_channel = cabin
         pub_channel = f"{cabin}-cmd"
@@ -464,19 +484,31 @@ class SendTemperatureSocketMessage(views.APIView):
             if not isinstance(msg, dict):
                 return False
 
-            inner = msg.get("message")
+            inner = msg.get("message", msg)
             if not isinstance(inner, dict):
                 return False
 
             return inner.get("vs") == "tmp"
 
-        result = broker.publish_and_wait(
-            sub_channel=sub_channel,
-            pub_channel=pub_channel,
-            message=message,
-            predicate=predicate,
-            timeout=90,
-        )
+        try:
+            result = broker.publish_and_wait(
+                sub_channel=sub_channel,
+                pub_channel=pub_channel,
+                message=message,
+                predicate=predicate,
+                timeout=TEMPERATURE_RESPONSE_TIMEOUT_SECONDS,
+                connect_timeout=TEMPERATURE_CONNECT_TIMEOUT_SECONDS,
+            )
+        except (RuntimeError, OSError, SocketIOError):
+            logger.exception("No se pudo solicitar temperatura en la cabina %s", cabin)
+            return JsonResponse(
+                {
+                    "result": False,
+                    "error": "No se pudo conectar con el servidor de la cabina",
+                    "channel": sub_channel,
+                },
+                status=503,
+            )
 
         if result is None:
             return JsonResponse(

@@ -20,6 +20,8 @@ class SocketBroker:
         self.url = url.rstrip("/")
         self._sio: Optional[socketio.Client] = None
         self._lock = threading.Lock()
+        self._connection_lock = threading.Lock()
+        self._connection_attempt = None
 
     def _connect(self, transports, socketio_path, headers, wait_timeout):
         self._sio = socketio.Client(
@@ -41,7 +43,7 @@ class SocketBroker:
             namespaces=None,
         )
 
-    def _ensure_client(self) -> socketio.Client:
+    def _connect_client(self) -> socketio.Client:
         with self._lock:
             if self._sio and self._sio.connected:
                 return self._sio
@@ -63,6 +65,38 @@ class SocketBroker:
                 except Exception as exc:
                     last_exc = exc
             raise RuntimeError(f"Socket.IO connect failed: {type(last_exc).__name__}: {last_exc}")
+
+    def _ensure_client(self, timeout: Optional[float] = None) -> socketio.Client:
+        if timeout is None:
+            return self._connect_client()
+
+        # A slow connection must not keep an HTTP request open. Share the
+        # connection attempt so repeated requests don't start more threads.
+        with self._connection_lock:
+            if self._sio and self._sio.connected:
+                return self._sio
+            if self._connection_attempt is None or self._connection_attempt[0].is_set():
+                ready = threading.Event()
+                outcome = {}
+                self._connection_attempt = (ready, outcome)
+
+                def connect():
+                    try:
+                        outcome["client"] = self._connect_client()
+                    except Exception as exc:
+                        outcome["error"] = exc
+                    finally:
+                        ready.set()
+
+                threading.Thread(target=connect, daemon=True).start()
+
+            ready, outcome = self._connection_attempt
+
+        if not ready.wait(timeout):
+            raise TimeoutError("Timeout conectando con el servidor Socket.IO")
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["client"]
 
     @staticmethod
     def _safe_unbind(sio: "socketio.Client", event_name: str, namespace: str = "/") -> None:
@@ -110,8 +144,9 @@ class SocketBroker:
         message: Dict[str, Any],
         predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
         timeout: int = 15,
+        connect_timeout: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
-        sio = self._ensure_client()
+        sio = self._ensure_client(timeout=connect_timeout)
         event = threading.Event()
         answer: Optional[Dict[str, Any]] = None
 
@@ -132,18 +167,17 @@ class SocketBroker:
         self._safe_bind(sio, sub_channel, on_any, "/")
 
         try:
-            sio.emit("subscribe", sub_channel)
-        except Exception:
-            sio.emit("subscribe", {"channel": sub_channel})
+            try:
+                sio.emit("subscribe", sub_channel)
+            except Exception:
+                sio.emit("subscribe", {"channel": sub_channel})
 
-        sio.emit("publish", {"channel": pub_channel, "message": message})
-
-        ok = event.wait(timeout)
-
-        self._safe_unbind(sio, "message", "/")
-        self._safe_unbind(sio, sub_channel, "/")
-
-        return answer if ok else None
+            sio.emit("publish", {"channel": pub_channel, "message": message})
+            ok = event.wait(timeout)
+            return answer if ok else None
+        finally:
+            self._safe_unbind(sio, "message", "/")
+            self._safe_unbind(sio, sub_channel, "/")
 
     def close(self):
         with self._lock:
