@@ -402,18 +402,10 @@ class SendEstetoSocketMessage(CabinAPIView):
         return HttpResponse(json.dumps({'result': True}), content_type='application/json')
 
 
-# Booth control
-class SendPatientExitSocketMessage(CabinAPIView):
+# API availability
+class SendPatientExitSocketMessage(views.APIView):
     def post(self, request):
-        cabin = self.cabin
-        message = {
-            "type": "navigation",
-            "vital-sign": "end-screen"
-        }
-        send_socket_message(f"{cabin}-cmd", message)
-        send_socket_message(cabin, message)
-
-        return HttpResponse(json.dumps({'result': True}), content_type='application/json')
+        return JsonResponse({'result': True})
 
 
 # Emergency

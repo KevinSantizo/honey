@@ -6,6 +6,10 @@ Servicio Django/DRF que expone endpoints para enviar comandos a las cabinas Bitm
 
 [Documentación vital-sings API](https://documenter.getpostman.com/view/25429540/2sB3dQwAK1)
 
+`POST /patient-exit/` permite comprobar que la API está en línea: devuelve
+HTTP `200` con `{"result": true}`, sin enviar mensajes al socket ni requerir
+`channel` o un cuerpo en la petición.
+
 ## Esperas y errores
 
 Todos los endpoints de cabina limitan la conexión Socket.IO a 5 segundos y

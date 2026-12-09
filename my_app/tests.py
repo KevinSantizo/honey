@@ -303,7 +303,7 @@ class SocketBrokerConnectionTests(SimpleTestCase):
 
 CABIN_ENDPOINTS = (
     "height", "weight", "esfigmo", "oxygen", "temperature", "stethoscope",
-    "patient-exit", "activate-emergency", "deactivate-emergency", "take-call",
+    "activate-emergency", "deactivate-emergency", "take-call",
     "end-call", "get-devices", "switch-derm-camera", "open-door", "close-door",
     "turn-on-light", "turn-off-light", "turn-on-ventilation", "turn-off-ventilation",
 )
@@ -411,10 +411,7 @@ class CabinApiTests(SimpleTestCase):
     def test_command_endpoints_preserve_published_messages(self):
         commands = {
             "stethoscope": [("34-cmd", {"type": "command", "vital-sign": "mic"})],
-            "patient-exit": [
-                (channel, {"type": "navigation", "vital-sign": "end-screen"})
-                for channel in ("34-cmd", "34")
-            ],
+            "patient-exit": [],
             "activate-emergency": [("34-cmd", {"type": "command", "vital-sign": "e-stop"})],
             "deactivate-emergency": [("34-cmd", {"type": "command", "vital-sign": "N-e-stop"})],
             "take-call": [("34-cmd", {
