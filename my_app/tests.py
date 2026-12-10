@@ -70,10 +70,14 @@ class PressureMeasurementApiTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         body = response.json()
-        self.assertTrue(body["result"])
-        self.assertEqual(body["status"], "done")
-        self.assertEqual(body["data"]["sis"], 120)
-        self.assertEqual(body["run_id"], str(measurement.pk))
+        self.assertEqual(body, {
+            "result": True,
+            "status": "done",
+            "channel": "34",
+            "message": {"sis": 120, "dias": 80, "map": 93, "bpm": 70},
+            "run_id": str(measurement.pk),
+            "error": None,
+        })
 
     def test_result_does_not_return_measurements_older_than_ttl(self):
         measurement = PressureMeasurement.objects.create(cabin="34")
@@ -131,6 +135,21 @@ class PressureMeasurementWorkerTests(TestCase):
         measurement.refresh_from_db()
         self.assertEqual(measurement.status, PressureMeasurement.Status.TIMEOUT)
 
+        response = self.client.post(
+            reverse("esfigmo"),
+            data={"channel": "34", "step": "result", "run_id": str(measurement.pk)},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            "result": True,
+            "status": "timeout",
+            "channel": "34",
+            "message": None,
+            "run_id": str(measurement.pk),
+            "error": None,
+        })
+
     @patch("my_app.views.broker.publish_and_wait", side_effect=TimeoutError("offline"))
     def test_worker_persists_connection_error_for_result_polling(self, publish_and_wait):
         measurement = PressureMeasurement.objects.create(cabin="34")
@@ -145,6 +164,8 @@ class PressureMeasurementWorkerTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "error")
         self.assertEqual(response.json()["error"], "offline")
+        self.assertIsNone(response.json()["message"])
+        self.assertNotIn("data", response.json())
 
 
 class FakeSocketClient:
@@ -188,7 +209,7 @@ class TemperatureApiTests(SimpleTestCase):
 
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.json(), {
-                        "result": True, "channel": "34", "data": reading,
+                        "result": True, "channel": "34", "message": reading,
                     })
                     self.assertEqual(socket_client.emitted[-1], (
                         "publish",
@@ -210,7 +231,7 @@ class TemperatureApiTests(SimpleTestCase):
             response = self.post_temperature({"channel": 34})
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["data"], reading)
+        self.assertEqual(response.json()["message"], reading)
         self.assertEqual(response.json()["channel"], "34")
 
     def test_missing_reading_returns_json_timeout(self):
@@ -332,7 +353,9 @@ class CabinApiTests(SimpleTestCase):
                     ):
                         response = self.post_cabin(endpoint)
                     self.assertEqual(response.status_code, 200)
-                    self.assertEqual(response.json()["data"], reading)
+                    self.assertEqual(response.json(), {
+                        "result": True, "channel": "34", "message": reading,
+                    })
 
     def test_oxygen_aggregates_both_readings(self):
         broker = SocketBroker()
@@ -345,7 +368,9 @@ class CabinApiTests(SimpleTestCase):
         with patch("my_app.views.broker", broker):
             response = self.post_cabin("oxygen")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["data"], {"SpO2": 98, "bpm": 70})
+        self.assertEqual(response.json(), {
+            "result": True, "channel": "34", "message": {"SpO2": 98, "bpm": 70},
+        })
 
     def test_all_synchronous_measurements_return_json_on_timeout(self):
         for endpoint in ("height", "weight", "oxygen", "temperature", "get-devices"):
@@ -360,6 +385,11 @@ class CabinApiTests(SimpleTestCase):
                     response = self.post_cabin(endpoint)
                 self.assertEqual(response.status_code, 408 if endpoint == "get-devices" else 504)
                 self.assertFalse(response.json()["result"])
+                if endpoint == "get-devices":
+                    self.assertEqual(response.json(), {
+                        "result": False, "status": "timeout", "channel": "34",
+                        "message": None,
+                    })
                 self.assertEqual(broker._sio.handlers["/"], {})
 
     def test_devices_accept_dict_and_serialized_readings(self):
@@ -377,7 +407,10 @@ class CabinApiTests(SimpleTestCase):
                 ):
                     response = self.post_cabin("get-devices")
                 self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.json()["data"], readings)
+                self.assertEqual(response.json(), {
+                    "result": True, "status": "done", "channel": "34",
+                    "message": readings,
+                })
 
     def test_devices_preserve_partial_readings_on_timeout(self):
         broker = SocketBroker()
@@ -388,7 +421,10 @@ class CabinApiTests(SimpleTestCase):
         ):
             response = self.post_cabin("get-devices")
         self.assertEqual(response.status_code, 408)
-        self.assertEqual(response.json()["data"], {"altura": True})
+        self.assertEqual(response.json(), {
+            "result": False, "status": "timeout", "channel": "34",
+            "message": {"altura": True},
+        })
 
     def test_connection_failure_returns_json_for_every_synchronous_cabin_endpoint(self):
         for endpoint in CABIN_ENDPOINTS:
@@ -475,7 +511,7 @@ class CabinApiTests(SimpleTestCase):
         payload = {"source": "test"}
         response = self.post_cabin("send-data", payload)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"result": True, "data": payload})
+        self.assertEqual(response.json(), {"result": True, "message": payload})
         new_event.return_value.add.assert_called_once_with(payload)
         new_event.return_value.send.assert_called_once_with()
 

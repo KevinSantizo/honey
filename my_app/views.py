@@ -108,7 +108,7 @@ class SingleVitalSignSocketMessage(CabinAPIView):
                 status=504,
             )
         return JsonResponse(
-            {"result": True, "channel": result["channel"], "data": result["message"]},
+            {"result": True, "channel": result["channel"], "message": result["message"]},
             status=200,
         )
 
@@ -132,7 +132,7 @@ class SendHoneyCombData(views.APIView):
         event.send()
 
         # Responder con los encabezados CORS
-        response = JsonResponse({'result': True, 'data': data})
+        response = JsonResponse({'result': True, 'message': data})
         response['Access-Control-Allow-Origin'] = '*'  # Cambia '*' por tu dominio de origen si es necesario
         return response
 
@@ -304,7 +304,7 @@ class SendPressureSocketMessage(CabinAPIView):
                 "result": True,
                 "status": measurement.status,
                 "channel": cabin,
-                "data": measurement.data,
+                "message": measurement.data,
                 "run_id": str(measurement.pk),
                 "error": measurement.error,
             },
@@ -377,7 +377,7 @@ class SendOxygenSocketMessage(CabinAPIView):
             {
                 "result": True,
                 "channel": result["channel"],
-                "data": readings,
+                "message": readings,
             },
             status=200,
         )
@@ -616,7 +616,7 @@ class GetDiveces(CabinAPIView):
                     "result": False,
                     "status": "timeout",
                     "channel": cabin,
-                    "data": readings if readings else None,
+                    "message": readings if readings else None,
                 },
                 status=408,
             )
@@ -626,7 +626,7 @@ class GetDiveces(CabinAPIView):
                 "result": True,
                 "status": "done",
                 "channel": cabin,
-                "data": readings,
+                "message": readings,
             },
             status=200,
         )

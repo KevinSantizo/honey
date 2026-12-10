@@ -10,6 +10,19 @@ Servicio Django/DRF que expone endpoints para enviar comandos a las cabinas Bitm
 HTTP `200` con `{"result": true}`, sin enviar mensajes al socket ni requerir
 `channel` o un cuerpo en la petición.
 
+## Formato de las respuestas
+
+Las respuestas con datos de `/height/`, `/weight/`, `/temperature/`, `/oxygen/`,
+`/esfigmo/`, `/get-devices/` y `/send-data/` devuelven el contenido dentro de
+`message`, en lugar de `data`. Por ejemplo, una medición de altura:
+
+```json
+{"result": true, "channel": "34", "message": {"vs": "height", "valor": 170}}
+```
+
+Los datos parciales de `/get-devices/` también se devuelven en `message`;
+si no hay datos al vencer la espera, su valor es `null`.
+
 ## Esperas y errores
 
 Todos los endpoints de cabina limitan la conexión Socket.IO a 5 segundos y
