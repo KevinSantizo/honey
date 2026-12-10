@@ -107,8 +107,12 @@ class SingleVitalSignSocketMessage(CabinAPIView):
                 },
                 status=504,
             )
+        # Preserve the data.message response contract used in b2b4b32.
+        data = result["message"]
+        if "message" not in data:
+            data = {"message": data}
         return JsonResponse(
-            {"result": True, "channel": result["channel"], "message": result["message"]},
+            {"result": True, "channel": result["channel"], "data": data},
             status=200,
         )
 
@@ -304,7 +308,7 @@ class SendPressureSocketMessage(CabinAPIView):
                 "result": True,
                 "status": measurement.status,
                 "channel": cabin,
-                "message": measurement.data,
+                "data": measurement.data,
                 "run_id": str(measurement.pk),
                 "error": measurement.error,
             },
@@ -377,7 +381,7 @@ class SendOxygenSocketMessage(CabinAPIView):
             {
                 "result": True,
                 "channel": result["channel"],
-                "message": readings,
+                "data": readings,
             },
             status=200,
         )
@@ -616,7 +620,7 @@ class GetDiveces(CabinAPIView):
                     "result": False,
                     "status": "timeout",
                     "channel": cabin,
-                    "message": readings if readings else None,
+                    "data": readings if readings else None,
                 },
                 status=408,
             )
@@ -626,7 +630,7 @@ class GetDiveces(CabinAPIView):
                 "result": True,
                 "status": "done",
                 "channel": cabin,
-                "message": readings,
+                "data": readings,
             },
             status=200,
         )

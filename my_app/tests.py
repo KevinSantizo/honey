@@ -74,7 +74,7 @@ class PressureMeasurementApiTests(TestCase):
             "result": True,
             "status": "done",
             "channel": "34",
-            "message": {"sis": 120, "dias": 80, "map": 93, "bpm": 70},
+            "data": {"sis": 120, "dias": 80, "map": 93, "bpm": 70},
             "run_id": str(measurement.pk),
             "error": None,
         })
@@ -145,7 +145,7 @@ class PressureMeasurementWorkerTests(TestCase):
             "result": True,
             "status": "timeout",
             "channel": "34",
-            "message": None,
+            "data": None,
             "run_id": str(measurement.pk),
             "error": None,
         })
@@ -164,8 +164,8 @@ class PressureMeasurementWorkerTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "error")
         self.assertEqual(response.json()["error"], "offline")
-        self.assertIsNone(response.json()["message"])
-        self.assertNotIn("data", response.json())
+        self.assertIsNone(response.json()["data"])
+        self.assertNotIn("message", response.json())
 
 
 class FakeSocketClient:
@@ -196,7 +196,12 @@ class TemperatureApiTests(SimpleTestCase):
     def test_returns_temperature_received_through_real_broker(self):
         reading = {"vs": "tmp", "valor": 36.5}
         for event_name in ("message", "34"):
-            for payload in (reading, {"channel": "34", "message": reading}):
+            for payload in (
+                reading,
+                {"channel": "34", "message": reading},
+                {"message": reading},
+                {"channel": "34", "message": {"message": reading}},
+            ):
                 with self.subTest(event_name=event_name, payload=payload):
                     socket_client = FakeSocketClient([payload], event_name=event_name)
                     broker = SocketBroker()
@@ -209,7 +214,7 @@ class TemperatureApiTests(SimpleTestCase):
 
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.json(), {
-                        "result": True, "channel": "34", "message": reading,
+                        "result": True, "channel": "34", "data": {"message": reading},
                     })
                     self.assertEqual(socket_client.emitted[-1], (
                         "publish",
@@ -231,7 +236,7 @@ class TemperatureApiTests(SimpleTestCase):
             response = self.post_temperature({"channel": 34})
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["message"], reading)
+        self.assertEqual(response.json()["data"], {"message": reading})
         self.assertEqual(response.json()["channel"], "34")
 
     def test_missing_reading_returns_json_timeout(self):
@@ -343,7 +348,12 @@ class CabinApiTests(SimpleTestCase):
             ("weight", "weight", 70),
         ):
             reading = {"vs": vital_sign, "valor": value}
-            for payload in (reading, {"channel": "34", "message": reading}):
+            for payload in (
+                reading,
+                {"channel": "34", "message": reading},
+                {"message": reading},
+                {"channel": "34", "message": {"message": reading}},
+            ):
                 with self.subTest(endpoint=endpoint, payload=payload):
                     broker = SocketBroker()
                     broker._sio = FakeSocketClient([payload])
@@ -354,8 +364,28 @@ class CabinApiTests(SimpleTestCase):
                         response = self.post_cabin(endpoint)
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.json(), {
-                        "result": True, "channel": "34", "message": reading,
+                        "result": True, "channel": "34", "data": {"message": reading},
                     })
+
+    def test_single_readings_preserve_historical_message_and_metadata(self):
+        # b2b4b32 returned the complete inner object as data when already wrapped.
+        for endpoint, sign, value in (
+            ("height", "height", 170), ("weight", "Weight", 70),
+            ("temperature", "tmp", 36.5),
+        ):
+            with self.subTest(endpoint=endpoint):
+                data = {"message": {"vs": sign, "valor": value}, "device_id": "sensor-1"}
+                broker = SocketBroker()
+                broker._sio = FakeSocketClient([{"channel": "34", "message": data}])
+                with (
+                    patch("my_app.views.broker", broker),
+                    patch("my_app.views.SOCKET_RESPONSE_TIMEOUT_SECONDS", 0.01),
+                ):
+                    response = self.post_cabin(endpoint)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {
+                    "result": True, "channel": "34", "data": data,
+                })
 
     def test_oxygen_aggregates_both_readings(self):
         broker = SocketBroker()
@@ -369,7 +399,7 @@ class CabinApiTests(SimpleTestCase):
             response = self.post_cabin("oxygen")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {
-            "result": True, "channel": "34", "message": {"SpO2": 98, "bpm": 70},
+            "result": True, "channel": "34", "data": {"SpO2": 98, "bpm": 70},
         })
 
     def test_all_synchronous_measurements_return_json_on_timeout(self):
@@ -388,7 +418,7 @@ class CabinApiTests(SimpleTestCase):
                 if endpoint == "get-devices":
                     self.assertEqual(response.json(), {
                         "result": False, "status": "timeout", "channel": "34",
-                        "message": None,
+                        "data": None,
                     })
                 self.assertEqual(broker._sio.handlers["/"], {})
 
@@ -409,7 +439,7 @@ class CabinApiTests(SimpleTestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json(), {
                     "result": True, "status": "done", "channel": "34",
-                    "message": readings,
+                    "data": readings,
                 })
 
     def test_devices_preserve_partial_readings_on_timeout(self):
@@ -423,7 +453,7 @@ class CabinApiTests(SimpleTestCase):
         self.assertEqual(response.status_code, 408)
         self.assertEqual(response.json(), {
             "result": False, "status": "timeout", "channel": "34",
-            "message": {"altura": True},
+            "data": {"altura": True},
         })
 
     def test_connection_failure_returns_json_for_every_synchronous_cabin_endpoint(self):

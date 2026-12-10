@@ -12,16 +12,31 @@ HTTP `200` con `{"result": true}`, sin enviar mensajes al socket ni requerir
 
 ## Formato de las respuestas
 
-Las respuestas con datos de `/height/`, `/weight/`, `/temperature/`, `/oxygen/`,
-`/esfigmo/`, `/get-devices/` y `/send-data/` devuelven el contenido dentro de
-`message`, en lugar de `data`. Por ejemplo, una medición de altura:
+Los endpoints de socket que existían en `b2b4b32` conservan el formato de
+respuesta de ese commit:
+
+| Endpoints | Contenido de la respuesta |
+| --- | --- |
+| `/height/`, `/weight/`, `/temperature/` | Lectura dentro de `data.message` |
+| `/oxygen/` | `data` con `SpO2` y `bpm` |
+| `/esfigmo/` | Resultado final en `data` con `sis`, `dias`, `map` y `bpm` |
+| `/get-devices/` | Estado de los dispositivos dentro de `data` |
+| `/stethoscope/`, `/patient-exit/`, `/activate-emergency/`, `/deactivate-emergency/`, `/take-call/`, `/end-call/`, `/switch-derm-camera/` | Éxito HTTP `200` con `{"result": true}` |
+
+Por ejemplo, una medición de altura:
 
 ```json
-{"result": true, "channel": "34", "message": {"vs": "height", "valor": 170}}
+{"result": true, "channel": "34", "data": {"message": {"vs": "height", "valor": 170}}}
 ```
 
-Los datos parciales de `/get-devices/` también se devuelven en `message`;
+Las lecturas individuales aceptan mensajes planos o envueltos y devuelven un
+solo envoltorio `message` dentro de `data`.
+
+Los datos parciales de `/get-devices/` también se devuelven en `data`;
 si no hay datos al vencer la espera, su valor es `null`.
+
+`/send-data/` es un endpoint de telemetría y devuelve el contenido enviado en
+`message`.
 
 ## Esperas y errores
 
